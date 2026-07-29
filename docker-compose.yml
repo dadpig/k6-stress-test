@@ -1,0 +1,116 @@
+# K6 load-testing demo stack.
+# Bring up everything except k6:  docker compose up -d
+# Run a k6 scenario:               docker compose run --rm k6 run /scripts/scenarios/ramp-up.js
+#
+# Demo/local credentials only. Never use these values in a real environment.
+
+networks:
+  loaddemo-net:
+    name: loaddemo-net
+
+volumes:
+  postgres-data:
+  prometheus-data:
+  grafana-data:
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: loaddemo-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-loaddemo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-loaddemo}
+      POSTGRES_DB: ${POSTGRES_DB:-loaddemo}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - loaddemo-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-loaddemo} -d ${POSTGRES_DB:-loaddemo}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  app:
+    build:
+      context: ./app
+    container_name: loaddemo-app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB:-loaddemo}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-loaddemo}
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:-loaddemo}
+      MANAGEMENT_METRICS_TAGS_APPLICATION: loaddemo
+    ports:
+      - "8080:8080"
+    networks:
+      - loaddemo-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health | grep -q '\"status\":\"UP\"' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  prometheus:
+    image: prom/prometheus:v2.55.0
+    container_name: loaddemo-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-remote-write-receiver
+      - --enable-feature=native-histograms
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+    ports:
+      - "9090:9090"
+    networks:
+      - loaddemo-net
+
+  grafana:
+    image: grafana/grafana:10.4.5
+    container_name: loaddemo-grafana
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "3000:3000"
+    networks:
+      - loaddemo-net
+
+  # k6 is gated by the "runner" profile so it never starts with `docker compose up`.
+  # Invoke it explicitly, e.g.:
+  #   docker compose run --rm k6 run /scripts/scenarios/ramp-up.js
+  k6:
+    image: grafana/k6:0.54.0
+    container_name: loaddemo-k6
+    profiles: ["runner"]
+    depends_on:
+      app:
+        condition: service_healthy
+      prometheus:
+        condition: service_started
+    environment:
+      BASE_URL: http://app:8080
+      K6_PROMETHEUS_RW_SERVER_URL: http://prometheus:9090/api/v1/write
+      K6_PROMETHEUS_RW_TREND_STATS: p(90),p(95),p(99),min,max,avg
+      K6_PROMETHEUS_RW_STALE_MARKERS: "true"
+      K6_OUT: experimental-prometheus-rw
+    volumes:
+      - ./k6:/scripts:ro
+    networks:
+      - loaddemo-net
+    entrypoint: ["k6"]
